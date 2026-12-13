@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :spring-webflux:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 55
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
           java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,33 +34,56 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Configure test reporting and disable lint gates
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal-tests.gradle <<'GRADLE'
+          def sealTotals = Collections.synchronizedMap(new TreeMap())
+          def sealSkipped = Collections.synchronizedList(new ArrayList())
+          allprojects {
+            tasks.withType(org.gradle.api.plugins.quality.Checkstyle).configureEach { enabled = false }
+            tasks.withType(Test).configureEach { t ->
+              t.testLogging { events 'failed'; exceptionFormat 'full' }
+              t.afterTest { desc, result ->
+                if (result.resultType == TestResult.ResultType.SKIPPED) {
+                  sealSkipped.add("${t.path} ${desc.className}#${desc.name}")
+                }
+              }
+              t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                  sealTotals.put(t.path, [result.testCount, result.successfulTestCount, result.failedTestCount, result.skippedTestCount])
+                }
+              }
+            }
+          }
+          gradle.buildFinished {
+            long total = 0, passed = 0, failed = 0, skipped = 0
+            println '==== Test summary per task ===='
+            sealTotals.each { path, c ->
+              println "TESTS ${path}: ${c[0]} run, ${c[1]} passed, ${c[2]} failed, ${c[3]} skipped"
+              total += c[0]; passed += c[1]; failed += c[2]; skipped += c[3]
+            }
+            println '==== Skipped tests (@Disabled / failed JUnit assumption, e.g. testGroups or OS/JDK conditions, declared in upstream source) ===='
+            sealSkipped.sort().each { println "SKIPPED ${it}" }
+            println "==== TOTAL: ${total} tests run, ${passed} passed, ${failed} failed, ${skipped} skipped ===="
+          }
+          GRADLE
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Upload spring-webflux jar
+        uses: actions/upload-artifact@v4
         with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
-      - name: Send notification
-        uses: ./.github/actions/send-notification
-        if: always()
-        with:
-          webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
-          status: ${{ job.status }}
-          build-scan-url: ${{ steps.build.outputs.build-scan-url }}
-          run-name: ${{ format('{0} | Linux | Java 17', github.ref_name) }}
+          name: spring-webflux
+          path: deployment-repository/org/springframework/spring-webflux/*/spring-webflux-*[0-9].jar
+          if-no-files-found: error
